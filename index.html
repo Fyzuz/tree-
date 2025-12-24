@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ethereal Hokkaido Tech-Tree</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background-color: #050110;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+    #root {
+      width: 100vw;
+      height: 100vh;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "react": "https://esm.sh/react@19.0.0",
+      "react-dom/client": "https://esm.sh/react-dom@19.0.0/client",
+      "three": "https://esm.sh/three@0.174.0",
+      "@react-three/fiber": "https://esm.sh/@react-three/fiber@9.0.0-rc.1",
+      "@react-three/drei": "https://esm.sh/@react-three/drei@10.0.0-rc.1",
+      "@react-three/postprocessing": "https://esm.sh/@react-three/postprocessing@2.16.3",
+      "@mediapipe/tasks-vision": "https://esm.sh/@mediapipe/tasks-vision@0.10.22-rc.20250304"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module">
+    import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+    import { createRoot } from 'react-dom/client';
+    import * as THREE from 'three';
+    import { Canvas, useFrame, extend } from '@react-three/fiber';
+    import { Bloom, EffectComposer, Noise, Vignette } from '@react-three/postprocessing';
+    import { OrbitControls, PerspectiveCamera, Environment } from '@react-three/drei';
+    import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+    const h = React.createElement;
+
+    // --- Constants ---
+    const COLORS = {
+      BG: '#050110',
+      SNOW_WHITE: '#FFFFFF',
+      ICE_GLOW: '#B0E0E6',
+      GRADIENT_TOP: '#87CEEB',
+      GRADIENT_MID: '#007FFF',
+      GRADIENT_BASE: '#00008B',
+    };
+
+    const INSTANCE_COUNTS = {
+      LEAVES: 6000,
+      SNOWFLAKES: 1200,
+      FALLING_SNOW: 2000,
+    };
+
+    const TREE_HEIGHT = 14;
+    const TREE_RADIUS = 6;
+    const TreeState = { TREE: 'TREE', EXPLODE: 'EXPLODE' };
+
+    // --- Geometries ---
+    class StarGeometry extends THREE.BufferGeometry {
+      constructor(innerRadius = 0.4, outerRadius = 1.2, points = 8) {
+        super();
+        const vertices = [];
+        const indices = [];
+        vertices.push(0, 0, 0.1, 0, 0, -0.1);
+        for (let i = 0; i < points * 2; i++) {
+          const radius = i % 2 === 0 ? outerRadius : innerRadius;
+          const angle = (i / (points * 2)) * Math.PI * 2;
+          vertices.push(Math.cos(angle) * radius, Math.sin(angle) * radius, 0);
+        }
+        for (let i = 0; i < points * 2; i++) {
+          const next = 2 + ((i + 1) % (points * 2));
+          indices.push(0, 2 + i, next, 1, next, 2 + i);
+        }
+        this.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+        this.setIndex(indices);
+        this.computeVertexNormals();
+      }
+    }
+
+    class SnowflakeGeometry extends THREE.BufferGeometry {
+      constructor(size = 0.5) {
+        super();
+        const vertices = new Float32Array([
+          -size, 0, 0,  size, 0, 0,
+          0, -size, 0,  0, size, 0,
+          -size*0.7, -size*0.7, 0, size*0.7, size*0.7, 0,
+          -size*0.7, size*0.7, 0, size*0.7, -size*0.7, 0
+        ]);
+        this.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
+      }
+    }
+
+    extend({ StarGeometry, SnowflakeGeometry });
+
+    // --- Components ---
+    const HandGestureOverlay = ({ videoRef, handData }) => {
+      return h('div', { className: "absolute bottom-6 right-6 w-48 h-36 rounded-2xl overflow-hidden border-2 border-white/20 shadow-2xl bg-black" },
+        h('video', {
+          ref: videoRef,
+          className: "w-full h-full object-cover scale-x-[-1]",
+          muted: true,
+          playsInline: true
+        }),
+        !handData.isVisible && h('div', { className: "absolute inset-0 flex items-center justify-center bg-black/60 backdrop-blur-sm transition-opacity" },
+          h('p', { className: "text-[10px] uppercase tracking-widest text-white/50 animate-pulse" }, "Show Hand to Start")
+        ),
+        h('div', { className: "absolute top-2 left-2 flex gap-1" },
+          h('div', { className: `w-1.5 h-1.5 rounded-full ${handData.isVisible ? 'bg-green-400 animate-ping' : 'bg-red-500'}` }),
+          h('div', { className: "text-[8px] font-mono opacity-60 text-white" }, "CAM_01")
+        ),
+        h('div', { className: "absolute bottom-2 left-2 right-2 flex justify-between items-end" },
+          h('div', { className: "text-[10px] font-bold text-white/80" },
+            handData.isGrabbing ? 'STATE: TREE' : 'STATE: CHAOS'
+          ),
+          h('div', { className: "text-[8px] opacity-40 text-white" }, "MP_LANDMARKER_V1")
+        )
+      );
+    };
+
+    const tempObject = new THREE.Object3D();
+    const tempColor = new THREE.Color();
+
+    const ChristmasTree = ({ treeState, handData }) => {
+      const leavesRef = useRef();
+      const snowflakesRef = useRef();
+      const fallingSnowRef = useRef();
+      const starRef = useRef();
+
+      const particles = useMemo(() => {
+        const data = { leaves: [], snowflakes: [], falling: [] };
+        const getTreePos = (index, count, isSnowflake) => {
+          const y = Math.random() * TREE_HEIGHT;
+          const r = TREE_RADIUS * (1 - y / TREE_HEIGHT) * (isSnowflake ? 1.05 : 0.85);
+          const angle = Math.random() * Math.PI * 2;
+          return [Math.cos(angle) * r, y, Math.sin(angle) * r];
+        };
+
+        for (let i = 0; i < INSTANCE_COUNTS.LEAVES; i++) {
+          const treePos = getTreePos(i, INSTANCE_COUNTS.LEAVES, false);
+          const explodePos = [(Math.random() - 0.5) * 50, (Math.random() - 0.5) * 50, (Math.random() - 0.5) * 50];
+          data.leaves.push({
+            tree: new THREE.Vector3(...treePos),
+            explode: new THREE.Vector3(...explodePos),
+            current: new THREE.Vector3(...explodePos),
+            rot: [Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI]
+          });
+        }
+        for (let i = 0; i < INSTANCE_COUNTS.SNOWFLAKES; i++) {
+          const treePos = getTreePos(i, INSTANCE_COUNTS.SNOWFLAKES, true);
+          const explodePos = [(Math.random() - 0.5) * 60, (Math.random() - 0.5) * 60, (Math.random() - 0.5) * 60];
+          data.snowflakes.push({
+            tree: new THREE.Vector3(...treePos),
+            explode: new THREE.Vector3(...explodePos),
+            current: new THREE.Vector3(...explodePos),
+            rot: [Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI]
+          });
+        }
+        for (let i = 0; i < INSTANCE_COUNTS.FALLING_SNOW; i++) {
+          data.falling.push({
+            pos: new THREE.Vector3((Math.random() - 0.5) * 60, Math.random() * 60 - 20, (Math.random() - 0.5) * 60),
+            speed: Math.random() * 0.05 + 0.02,
+            size: Math.random() * 0.1 + 0.05
+          });
+        }
+        return data;
+      }, []);
+
+      useFrame((state, delta) => {
+        const t = state.clock.getElapsedTime();
+        const isTree = treeState === TreeState.TREE;
+        const lerpFactor = isTree ? 0.07 : 0.03;
+        const rotationY = handData.isVisible && !isTree ? (handData.x - 0.5) * 4 : t * 0.15;
+
+        particles.leaves.forEach((p, i) => {
+          const target = isTree ? p.tree : p.explode;
+          p.current.lerp(target, lerpFactor);
+          tempObject.position.copy(p.current);
+          if (!isTree) tempObject.position.applyAxisAngle(new THREE.Vector3(0, 1, 0), rotationY);
+          tempObject.rotation.set(p.rot[0] + t * 0.2, p.rot[1], p.rot[2]);
+          tempObject.scale.setScalar(isTree ? 0.15 : 0.25);
+          tempObject.updateMatrix();
+          leavesRef.current.setMatrixAt(i, tempObject.matrix);
+          const h_val = p.current.y / TREE_HEIGHT;
+          if (h_val > 0.7) tempColor.set(COLORS.GRADIENT_TOP);
+          else if (h_val > 0.35) tempColor.set(COLORS.GRADIENT_MID);
+          else tempColor.set(COLORS.GRADIENT_BASE);
+          if (Math.sin(t * 2 + i) > 0.95) tempColor.lerp(new THREE.Color('#FFFFFF'), 0.5);
+          leavesRef.current.setColorAt(i, tempColor);
+        });
+
+        particles.snowflakes.forEach((p, i) => {
+          const target = isTree ? p.tree : p.explode;
+          p.current.lerp(target, lerpFactor * 0.9);
+          tempObject.position.copy(p.current);
+          if (!isTree) tempObject.position.applyAxisAngle(new THREE.Vector3(0, 1, 0), rotationY);
+          tempObject.rotation.set(t, p.rot[1] + t * 0.5, 0);
+          tempObject.scale.setScalar(isTree ? 0.2 : 0.4);
+          tempObject.updateMatrix();
+          snowflakesRef.current.setMatrixAt(i, tempObject.matrix);
+        });
+
+        particles.falling.forEach((p, i) => {
+          p.pos.y -= p.speed;
+          if (p.pos.y < -20) p.pos.y = 40;
+          p.pos.x += Math.sin(t + i) * 0.01;
+          tempObject.position.copy(p.pos);
+          tempObject.scale.setScalar(p.size);
+          tempObject.updateMatrix();
+          fallingSnowRef.current.setMatrixAt(i, tempObject.matrix);
+        });
+
+        if (starRef.current) {
+          starRef.current.position.y = isTree ? TREE_HEIGHT + 1 : 40;
+          starRef.current.rotation.y += delta * 1.5;
+          starRef.current.scale.setScalar(isTree ? 1.2 : 0.001);
+        }
+
+        leavesRef.current.instanceMatrix.needsUpdate = true;
+        if (leavesRef.current.instanceColor) leavesRef.current.instanceColor.needsUpdate = true;
+        snowflakesRef.current.instanceMatrix.needsUpdate = true;
+        fallingSnowRef.current.instanceMatrix.needsUpdate = true;
+      });
+
+      return h('group', { position: [0, -TREE_HEIGHT / 2, 0] },
+        h('instancedMesh', { ref: leavesRef, args: [null, null, INSTANCE_COUNTS.LEAVES] },
+          h('octahedronGeometry', { args: [1, 0] }),
+          h('meshStandardMaterial', { metalness: 0.8, roughness: 0.1, transparent: true, opacity: 0.9 })
+        ),
+        h('instancedMesh', { ref: snowflakesRef, args: [null, null, INSTANCE_COUNTS.SNOWFLAKES] },
+          h('snowflakeGeometry', { args: [1] }),
+          h('meshBasicMaterial', { color: COLORS.SNOW_WHITE, transparent: true, opacity: 0.8, side: THREE.DoubleSide })
+        ),
+        h('instancedMesh', { ref: fallingSnowRef, args: [null, null, INSTANCE_COUNTS.FALLING_SNOW] },
+          h('sphereGeometry', { args: [0.5, 6, 6] }),
+          h('meshBasicMaterial', { color: "#ffffff", transparent: true, opacity: 0.4 })
+        ),
+        h('group', { ref: starRef },
+          h('mesh', null,
+            h('starGeometry', { args: [0.5, 1.5, 8] }),
+            h('meshStandardMaterial', { color: "#FFFFFF", emissive: COLORS.GRADIENT_TOP, emissiveIntensity: 15 })
+          ),
+          h('pointLight', { intensity: 30, distance: 20, color: COLORS.GRADIENT_TOP }),
+          h('mesh', { scale: 2.5 },
+            h('sphereGeometry', { args: [1, 16, 16] }),
+            h('meshBasicMaterial', { color: COLORS.GRADIENT_TOP, transparent: true, opacity: 0.05 })
+          )
+        )
+      );
+    };
+
+    const App = () => {
+      const [treeState, setTreeState] = useState(TreeState.TREE);
+      const [handData, setHandData] = useState({ x: 0.5, y: 0.5, isGrabbing: false, isVisible: false });
+      const videoRef = useRef(null);
+      const landmarkerRef = useRef(null);
+      const lastVideoTimeRef = useRef(-1);
+
+      const handleCanvasClick = useCallback(() => {
+        setTreeState(prev => prev === TreeState.TREE ? TreeState.EXPLODE : TreeState.TREE);
+      }, []);
+
+      useEffect(() => {
+        let animationId;
+        const init = async () => {
+          try {
+            const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm");
+            landmarkerRef.current = await HandLandmarker.createFromOptions(vision, {
+              baseOptions: {
+                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                delegate: "GPU"
+              },
+              runningMode: "VIDEO",
+              numHands: 1
+            });
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            if (videoRef.current) {
+              videoRef.current.srcObject = stream;
+              videoRef.current.play();
+            }
+            detect();
+          } catch (e) { console.error(e); }
+        };
+
+        const detect = () => {
+          if (videoRef.current && landmarkerRef.current && videoRef.current.readyState >= 2) {
+            const now = performance.now();
+            if (videoRef.current.currentTime !== lastVideoTimeRef.current) {
+              lastVideoTimeRef.current = videoRef.current.currentTime;
+              const result = landmarkerRef.current.detectForVideo(videoRef.current, now);
+              if (result.landmarks && result.landmarks.length > 0) {
+                const landmarks = result.landmarks[0];
+                const palmBase = landmarks[0];
+                const thumbTip = landmarks[4];
+                const indexTip = landmarks[8];
+                const middleTip = landmarks[12];
+                const ringTip = landmarks[16];
+                const pinkyTip = landmarks[20];
+                const dist = (p1, p2) => Math.sqrt((p1.x - p2.x)**2 + (p1.y - p2.y)**2);
+                const isGrabbing = dist(thumbTip, indexTip) < 0.05 || [indexTip, middleTip, ringTip, pinkyTip].every(tip => dist(tip, palmBase) < 0.15);
+                setHandData({ x: 1 - palmBase.x, y: palmBase.y, isGrabbing, isVisible: true });
+                setTreeState(isGrabbing ? TreeState.TREE : TreeState.EXPLODE);
+              } else {
+                setHandData(prev => ({ ...prev, isVisible: false }));
+              }
+            }
+          }
+          animationId = requestAnimationFrame(detect);
+        };
+        init();
+        return () => cancelAnimationFrame(animationId);
+      }, []);
+
+      return h('div', { className: "relative w-full h-full bg-[#050110] text-white overflow-hidden" },
+        h(Canvas, { onClick: handleCanvasClick, dpr: [1, 2] },
+          h(PerspectiveCamera, { makeDefault: true, position: [0, 8, 28], fov: 40 }),
+          h('color', { attach: "background", args: ['#050110'] }),
+          h('ambientLight', { intensity: 0.2 }),
+          h('pointLight', { position: [0, 20, 10], intensity: 1.2, color: "#87CEEB" }),
+          h(ChristmasTree, { treeState, handData }),
+          h(EffectComposer, { disableNormalPass: true },
+            h(Bloom, { luminanceThreshold: 0.3, luminanceSmoothing: 0.9, intensity: 2.0 }),
+            h(Noise, { opacity: 0.03 }),
+            h(Vignette, { darkness: 1.2 })
+          ),
+          h(OrbitControls, {
+            enablePan: false,
+            minDistance: 15,
+            maxDistance: 50,
+            autoRotate: treeState === TreeState.TREE,
+            autoRotateSpeed: 0.8
+          }),
+          h(Environment, { preset: "night" })
+        ),
+        h('div', { className: "absolute top-10 left-10 pointer-events-none select-none" },
+          h('h1', { className: "text-5xl font-thin tracking-[0.2em] text-blue-200" }, "HOKKAIDO"),
+          h('h2', { className: "text-sm tracking-[0.5em] text-blue-400 mt-1 uppercase font-bold" }, "Winter Solstice"),
+          h('div', { className: "mt-6 h-[1px] w-24 bg-gradient-to-r from-blue-400 to-transparent" }),
+          h('p', { className: "mt-6 text-[10px] tracking-widest text-blue-300/40 max-w-[200px] leading-relaxed" },
+            "MONOCHROMATIC BLUE SERIES\nGESTURE DRIVEN GENERATIVE ART"
+          )
+        ),
+        h(HandGestureOverlay, { videoRef, handData }),
+        handData.isVisible && h('div', {
+          className: "fixed pointer-events-none transition-transform duration-75 border border-white/20 rounded-full flex items-center justify-center",
+          style: {
+            left: `${handData.x * 100}%`,
+            top: `${handData.y * 100}%`,
+            width: handData.isGrabbing ? '30px' : '60px',
+            height: handData.isGrabbing ? '30px' : '60px',
+            transform: 'translate(-50%, -50%)',
+            background: handData.isGrabbing ? 'rgba(135, 206, 235, 0.3)' : 'rgba(255, 255, 255, 0.05)',
+            boxShadow: `0 0 30px ${handData.isGrabbing ? '#87CEEB' : 'transparent'}`
+          }
+        }, h('div', { className: "w-1 h-1 bg-white rounded-full opacity-50" }))
+      );
+    };
+
+    const container = document.getElementById('root');
+    const root = createRoot(container);
+    root.render(h(React.StrictMode, null, h(App)));
+  </script>
+</body>
+</html>

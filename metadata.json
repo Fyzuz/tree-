@@ -1,0 +1,7 @@
+{
+  "name": "Copy of Ethereal Hokkaido Tech-Tree",
+  "description": "A high-fidelity 3D Christmas experience featuring 7,000+ instanced geometries, MediaPipe hand gesture control, and a cinematic Hokkaido-inspired aesthetic.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}
